@@ -1,6 +1,6 @@
 # Three-Way Match Agent on the DevLCodes dataset: design
 
-Date: 2026-11-28. Status: draft for approval (design review done; four gaps settled as Claude's calls, see Timing, duplicates, unlinked invoices and scoring). Supersedes the step plan in [2026-11-05-three-way-match-rebuild-design.md](2026-11-05-three-way-match-rebuild-design.md) from Phase 3 onward; that document's step protocol, constraints and calls still apply unless changed here.
+Date: 2026-11-28. Status: draft for approval (design review done; four gaps settled as Claude's calls, see Timing, duplicates, unlinked invoices and scoring). Updated the same day: three type-specific lanes for extraction and validation. Supersedes the step plan in [2026-11-05-three-way-match-rebuild-design.md](2026-11-05-three-way-match-rebuild-design.md) from Phase 3 onward; that document's step protocol, constraints and calls still apply unless changed here.
 
 ## Intent
 
@@ -23,7 +23,8 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 ## Goals
 
 - Documents enter one at a time, on production-style timelines, never as a ready-made packet.
-- One Postgres queue per stage: `ocr` → `validate` → `link` → `match` → `investigate` → `approve`.
+- One Postgres queue per stage: a shared `ocr` queue, then **three type-specific lanes** (`extract_po` → `validate_po`, `extract_receipt` → `validate_receipt`, `extract_invoice` → `validate_invoice`), converging on `link` → `match` → `investigate` → `approve`.
+- Each lane has its own prompt, schema, validators, tests and accuracy score, and can be tuned per source system without touching the other two.
 - Every document format is read: Word directly, digital PDF with a text-layer cross-check, scans with Nemotron OCR.
 - Validated documents are linked into cases by PO number; incomplete cases wait, then proceed with what they have.
 - Deterministic rules give each case one of the dataset's 11 verdicts and raise suspicious signals.
@@ -51,6 +52,7 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 - Use the owner's Hugging Face dataset.
 - Documents arrive on different timelines, as in production.
 - Separate queues per stage, in Postgres.
+- **Three type-specific lanes** for extraction and validation (purchase order, goods receipt, invoice), because in production each type comes from a different system and is tuned separately. OCR stays shared; the lanes converge at linking.
 - Documents that fail validation, and cases that don't match, go to human approval.
 - **Approach A:** rules decide the match; the agent investigates flagged and suspicious cases. The agent sends cases for human approval and can explain a flag but never clear one.
 - Rework the existing repo onto the dataset.
@@ -72,6 +74,14 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 | Postgres queues (pgmq) in the same database as the state | A state change and its next job commit in one transaction (no dual-write problem); one system; free on Supabase; thousands of jobs a minute is ample | **Yes** (owner) |
 | Separate broker (Pub/Sub, SQS, Redis, Kafka) | Higher throughput and fan-out; needs an outbox to avoid lost or duplicate jobs; another service to run | No |
 
+**Pipeline shape**
+
+| Approach | Trade-off | Picked |
+|---|---|---|
+| One pipeline, type logic inside shared stages | Fewest queues; but tuning one type risks the others, and one backlog stalls all three | No |
+| Fully separate pipelines per type, OCR included | Maximum isolation; but OCR depends on file format, not type, so it would be written three times, and the lanes must still meet to link | No |
+| **Shared OCR, three type-specific lanes for extraction and validation, converging at linking** | Each type tuned, tested, scaled and failing on its own; OCR written once; one place where cases are built | **Yes** (owner) |
+
 **Where to build**
 
 | Approach | Trade-off | Picked |
@@ -83,13 +93,26 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 
 ```mermaid
 flowchart TB
-    SIM["Arrival simulator<br/>replays dataset cases on staggered timelines"] --> UP["Upload API<br/>stores the file, records the document"]
+    SIM["Arrival simulator<br/>replays dataset cases on staggered timelines"] --> UP["Upload API<br/>stores the file, records the document and its channel"]
     UP --> Q1[["queue: ocr"]]
-    Q1 --> OCR["OCR worker<br/>Word: direct text · digital PDF: Nemotron + text layer · scans: Nemotron OCR"]
-    OCR --> Q2[["queue: validate"]]
-    Q2 --> VAL["Validation worker<br/>LLM to schema · Pydantic · completeness check"]
-    VAL -- passes --> Q3[["queue: link"]]
-    VAL -- "fails after retry" --> Q6
+    Q1 --> OCR["OCR worker (shared)<br/>Word: direct text · digital PDF: Nemotron + text layer · scans: Nemotron OCR"]
+
+    OCR -- "role = purchase order" --> QP1[["extract_po"]]
+    OCR -- "role = goods receipt" --> QR1[["extract_receipt"]]
+    OCR -- "role = invoice" --> QI1[["extract_invoice"]]
+
+    subgraph lanePO["Purchase order lane"]
+        QP1 --> EP["Extract PO<br/>PO prompt + source profile"] --> QP2[["validate_po"]] --> VP["Validate PO<br/>lines add up to subtotal, tax, total"]
+    end
+    subgraph laneGRN["Goods receipt lane"]
+        QR1 --> ER["Extract receipt<br/>receipt prompt + source profile"] --> QR2[["validate_receipt"]] --> VR["Validate receipt<br/>accepted + rejected = received"]
+    end
+    subgraph laneINV["Invoice lane"]
+        QI1 --> EI["Extract invoice<br/>invoice prompt + vendor profile"] --> QI2[["validate_invoice"]] --> VI["Validate invoice<br/>required fields, PO ref, vendor tax ID<br/>(math errors become findings)"]
+    end
+
+    VP & VR & VI -- passes --> Q3[["queue: link"]]
+    VP & VR & VI -- "fails after retry" --> Q6
     Q3 --> LINK["Link worker<br/>joins by PO number · wait limits · duplicates · unlinked invoices"]
     LINK -- "case complete or wait limit passed" --> Q4[["queue: match"]]
     Q4 --> RULES["Rules worker<br/>SKU match · tolerance policy · 11 verdicts · suspicious signals"]
@@ -103,8 +126,8 @@ flowchart TB
     classDef queue fill:#f8ead2,stroke:#d7932a,color:#1c2530
     classDef worker fill:#d8eeea,stroke:#2a9d8f,color:#1c2530
     classDef person fill:#ffffff,stroke:#586473,color:#1c2530
-    class Q1,Q2,Q3,Q4,Q5,Q6 queue
-    class OCR,VAL,LINK,RULES,AGENT worker
+    class Q1,QP1,QP2,QR1,QR2,QI1,QI2,Q3,Q4,Q5,Q6 queue
+    class OCR,EP,VP,ER,VR,EI,VI,LINK,RULES,AGENT worker
     class HUMAN person
 ```
 
@@ -141,6 +164,23 @@ sequenceDiagram
 ```
 
 The simulator uses a simulated clock so a 15-day timeline replays in seconds, and a seed so every run is repeatable. Timelines are the builder's to tune; the table is the starting point.
+
+## The three lanes
+
+OCR depends on the file's **format**; extraction and validation depend on the document's **type** and **source system**. So OCR is one shared stage, and each type gets its own lane with two queues: extraction (an LLM call: slow, rate-limited, retried with feedback) and validation (code: fast, deterministic). Keeping them on separate queues lets a validation rule change be re-run over stored extractions without paying for the LLM again.
+
+| | Purchase order lane | Goods receipt lane | Invoice lane |
+|---|---|---|---|
+| Comes from (production) | Your ERP | Your warehouse system | Vendors, by email or portal |
+| Model | `PurchaseOrder` | `GoodsReceipt` | `Invoice` |
+| Prompt focus | PO number, vendor and tax ID, shipping terms, SKU lines with agreed prices, tax rate, freight | GRN and PO numbers, per-SKU ordered / received / accepted / rejected, condition, dock notes and stamps | Invoice number, PO and GRN references, vendor and tax ID, SKU lines, tax, freight, total |
+| Validation in code | Line totals = qty × price; subtotal + tax + freight = total | accepted + rejected = received for every line; every line has a SKU | Same arithmetic as the PO; PO reference present; vendor tax ID present. (Wrong arithmetic is recorded as a finding for the rules, not a validation failure: a vendor's math error is a real-world verdict, `REJECT_INVOICE_MATH_ERROR`.) |
+| Completeness check | Item rows in the parsed tables (step 01.9) | Item rows in the parsed tables | Item rows in the parsed tables |
+| Scored on | Field accuracy, PO documents | Field accuracy, receipt documents | Field accuracy, invoice documents |
+
+**Source profiles.** Tuning for a particular ERP, warehouse system or vendor template lives inside a lane as a small profile, not as another pipeline: a few lines of configuration (where the numbers sit, column names such as `Qty Ord`, date format) and optional worked examples that are added to that lane's prompt. Ten source systems are ten profiles in one lane. The dataset's vendors use distinct invoice templates (`template_style`), so profiles can be tried and measured on the invoice lane.
+
+**Structured sources later.** In many companies POs and receipts arrive as records from the ERP and warehouse systems through an API, not as files. A lane can then accept a structured record and skip OCR and extraction, without changing the other lanes. This build reads all three as files, because that is what the dataset provides.
 
 ## Reading each format
 
@@ -332,7 +372,7 @@ An approval stores the approver, the decision and a hash of the exact action; a 
 | Measure | On | Method |
 |---|---|---|
 | Rules correctness | 2,000 train cases | Rules on ground-truth fields vs `tolerance_verdict` (target: all agree, or each disagreement explained) |
-| Field accuracy | Train sample during building; 500 test at the end | Extracted fields vs ground truth, per field and per format (Word, digital PDF, scanned PDF, image) |
+| Field accuracy | Train sample during building; 500 test at the end | Extracted fields vs ground truth, **per lane**, per field and per format (Word, digital PDF, scanned PDF, image) |
 | Verdict accuracy end to end | 500 test cases, once, at the end | Full pipeline from files vs `tolerance_verdict`, with a confusion matrix |
 | Agent root cause | Flagged test cases | Proposal's cause vs the case's `primary_discrepancy_type` |
 
@@ -346,8 +386,8 @@ Phases 0–2 and step 03.1 are done and stay as they are. The new phases replace
 |---|---|
 | **4 · Dataset** | 4.1 download the dataset and explore one case of each scenario · 4.2 arrival simulator: timelines for every case, printed as a schedule |
 | **5 · Reading every format** | 5.1 Word documents read directly · 5.2 images to Nemotron (skew, stamps, handwriting) · 5.3 digital and scanned PDFs, text-layer cross-check · 5.4 reading accuracy per format on a train sample |
-| **6 · Extraction and validation** | 6.1 new models: `PurchaseOrder`, `GoodsReceipt`, `Invoice` · 6.2 extraction per role with retry and completeness check · 6.3 field accuracy against ground truth on a train sample |
-| **7 · Database and queues** | 7.1 migrations: documents, cases, events (append-only) · 7.2 one pgmq queue per stage; a job's life on a queue · 7.3 worker: idempotent handling, retries, dead-letter queue · 7.4 validation failure routed to human review |
+| **6 · The three lanes** | 6.1 the shared lane pieces: models, extraction with retry and completeness check, validation interface · 6.2 purchase order lane: prompt, validators, field accuracy on a train sample · 6.3 goods receipt lane: same · 6.4 invoice lane: same · 6.5 one source profile on the invoice lane, measured against the lane without it |
+| **7 · Database and queues** | 7.1 migrations: documents, cases, events (append-only) · 7.2 the queues (`ocr`, the six lane queues, `link`, `match`, `investigate`, `approve`); a job's life on a queue · 7.3 worker: idempotent handling, retries, dead-letter queue · 7.4 validation failure routed to human review |
 | **8 · Tracking** | 8.1 link by PO number, in any arrival order · 8.2 wait limits on the simulated clock · 8.3 duplicates and unlinked invoices |
 | **9 · Rules** | 9.1 SKU matching and findings · 9.2 tolerance policy and the 11 verdicts · 9.3 suspicious signals · 9.4 rules on ground-truth fields for all 2,000 train cases |
 | **10 · Agent** | 10.1 one tool call through LangGraph on the NVIDIA model · 10.2 the read-only tools, one at a time · 10.3 the loop, `Proposal` and evidence check · 10.4 agent root cause on flagged train cases |
@@ -373,6 +413,9 @@ Phases 0–2 and step 03.1 are done and stay as they are. The new phases replace
 - Wait limit: 10 simulated days from when a case opens.
 - Simulated clock with a fixed seed for repeatable replays.
 - Word files are read with `python-docx`, not converted to images.
+- Extraction and validation are separate queues within each lane, so validation rules can be re-run without new LLM calls.
+- A vendor's arithmetic error is recorded as a finding for the rules, not a validation failure, so it reaches the `REJECT_INVOICE_MATH_ERROR` verdict instead of the human-review queue for unreadable documents.
+- Source profiles are configuration plus optional examples inside a lane.
 - Phases renumbered from 4 so Phase 0–2 and step 03.1 records keep their numbers.
 - The notebook page is updated at the end of each phase, as before.
 
