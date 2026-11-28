@@ -1,6 +1,6 @@
 # Three-Way Match Agent on the DevLCodes dataset: design
 
-Date: 2026-11-28. Status: draft for approval (design review done; four gaps settled as Claude's calls, see Timing, duplicates, unlinked invoices and scoring). Updated the same day: three type-specific lanes for extraction and validation. Supersedes the step plan in [2026-11-05-three-way-match-rebuild-design.md](2026-11-05-three-way-match-rebuild-design.md) from Phase 3 onward; that document's step protocol, constraints and calls still apply unless changed here.
+Date: 2026-11-28. Status: draft for approval (design review done; four gaps settled as Claude's calls, see Timing, duplicates, unlinked invoices and scoring). Updated the same day: three type-specific lanes starting at arrival, and code-first extraction with an LLM fallback. Supersedes the step plan in [2026-11-05-three-way-match-rebuild-design.md](2026-11-05-three-way-match-rebuild-design.md) from Phase 3 onward; that document's step protocol, constraints and calls still apply unless changed here.
 
 ## Intent
 
@@ -23,9 +23,10 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 ## Goals
 
 - Documents enter one at a time, on production-style timelines, never as a ready-made packet.
-- One Postgres queue per stage: a shared `ocr` queue, then **three type-specific lanes** (`extract_po` → `validate_po`, `extract_receipt` → `validate_receipt`, `extract_invoice` → `validate_invoice`), converging on `link` → `match` → `investigate` → `approve`.
+- One Postgres queue per stage. **Three type-specific lanes start at arrival**, routed by the channel the file came from: `read_po` → `extract_po` → `validate_po`, `read_receipt` → `extract_receipt` → `validate_receipt`, `read_invoice` → `extract_invoice` → `validate_invoice`. They converge on `link` → `match` → `investigate` → `approve`.
+- **Code first, model only when needed:** Word files and digital PDFs are read without OCR, and their fields are parsed by code; the LLM is the fallback when the code parser's result fails validation. Only scans go through OCR.
 - Each lane has its own prompt, schema, validators, tests and accuracy score, and can be tuned per source system without touching the other two.
-- Every document format is read: Word directly, digital PDF with a text-layer cross-check, scans with Nemotron OCR.
+- Every document format is read by the cheapest accurate route: Word from its own tables and text, digital PDF from its text layer, scans with Nemotron OCR.
 - Validated documents are linked into cases by PO number; incomplete cases wait, then proceed with what they have.
 - Deterministic rules give each case one of the dataset's 11 verdicts and raise suspicious signals.
 - An agent investigates every case that is not a clean approval and proposes a verdict with cited evidence.
@@ -52,7 +53,8 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 - Use the owner's Hugging Face dataset.
 - Documents arrive on different timelines, as in production.
 - Separate queues per stage, in Postgres.
-- **Three type-specific lanes** for extraction and validation (purchase order, goods receipt, invoice), because in production each type comes from a different system and is tuned separately. OCR stays shared; the lanes converge at linking.
+- **Three type-specific lanes** (purchase order, goods receipt, invoice), because in production each type comes from a different system and is tuned separately. The lanes **start at arrival**: the channel already says which type a file is, so nothing waits on a shared stage. Reading code is shared; the queues are not. The lanes converge at linking.
+- **Code-first extraction:** read fields with code wherever the file format allows (Word, digital PDF); use the LLM as a fallback when code can't produce a valid document, and OCR only for scans.
 - Documents that fail validation, and cases that don't match, go to human approval.
 - **Approach A:** rules decide the match; the agent investigates flagged and suspicious cases. The agent sends cases for human approval and can explain a flag but never clear one.
 - Rework the existing repo onto the dataset.
@@ -80,7 +82,15 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 |---|---|---|
 | One pipeline, type logic inside shared stages | Fewest queues; but tuning one type risks the others, and one backlog stalls all three | No |
 | Fully separate pipelines per type, OCR included | Maximum isolation; but OCR depends on file format, not type, so it would be written three times, and the lanes must still meet to link | No |
-| **Shared OCR, three type-specific lanes for extraction and validation, converging at linking** | Each type tuned, tested, scaled and failing on its own; OCR written once; one place where cases are built | **Yes** (owner) |
+| Shared OCR queue, then three lanes for extraction and validation | OCR code written once; but a backlog of scanned invoices delays POs and receipts at the shared stage | No (first draft) |
+| **Three lanes from arrival (read → extract → validate each), shared reading code, converging at linking** | The channel already gives the type, so each lane is isolated end to end; reading code is still written once | **Yes** (owner) |
+
+**How fields are extracted**
+
+| Approach | Trade-off | Picked |
+|---|---|---|
+| OCR and LLM for every document | One route, simplest; but pays for OCR on files that already carry their text (58% of the dataset) and for an LLM call on tables code can read exactly | No |
+| **Code first, LLM fallback, OCR only for scans** | Word tables and PDF text layers are read exactly, fast and free; a code parser breaks on a template it hasn't seen, so validation catches that and falls back to the LLM; fallback rate is measured per lane | **Yes** (owner) |
 
 **Where to build**
 
@@ -93,26 +103,24 @@ The dataset has 2,500 cases (2,000 train, 500 test) and 7,500 documents across 1
 
 ```mermaid
 flowchart TB
-    SIM["Arrival simulator<br/>replays dataset cases on staggered timelines"] --> UP["Upload API<br/>stores the file, records the document and its channel"]
-    UP --> Q1[["queue: ocr"]]
-    Q1 --> OCR["OCR worker (shared)<br/>Word: direct text · digital PDF: Nemotron + text layer · scans: Nemotron OCR"]
+    SIM["Arrival simulator<br/>replays dataset cases on staggered timelines"] --> UP["Upload API<br/>stores the file, records the document; channel sets the role"]
 
-    OCR -- "role = purchase order" --> QP1[["extract_po"]]
-    OCR -- "role = goods receipt" --> QR1[["extract_receipt"]]
-    OCR -- "role = invoice" --> QI1[["extract_invoice"]]
+    UP -- "ERP → purchase order" --> QP0[["read_po"]]
+    UP -- "warehouse → goods receipt" --> QR0[["read_receipt"]]
+    UP -- "AP inbox → invoice" --> QI0[["read_invoice"]]
 
     subgraph lanePO["Purchase order lane"]
-        QP1 --> EP["Extract PO<br/>PO prompt + source profile"] --> QP2[["validate_po"]] --> VP["Validate PO<br/>lines add up to subtotal, tax, total"]
+        QP0 --> RP["Read<br/>Word: tables + text · PDF: text layer<br/>scan: Nemotron OCR"] --> QP1[["extract_po"]] --> EP["Extract<br/>code parser first · LLM fallback"] --> QP2[["validate_po"]] --> VP["Validate PO<br/>lines add up to subtotal, tax, total"]
     end
     subgraph laneGRN["Goods receipt lane"]
-        QR1 --> ER["Extract receipt<br/>receipt prompt + source profile"] --> QR2[["validate_receipt"]] --> VR["Validate receipt<br/>accepted + rejected = received"]
+        QR0 --> RR["Read<br/>same reading code"] --> QR1[["extract_receipt"]] --> ER["Extract<br/>code parser first · LLM fallback"] --> QR2[["validate_receipt"]] --> VR["Validate receipt<br/>accepted + rejected = received"]
     end
     subgraph laneINV["Invoice lane"]
-        QI1 --> EI["Extract invoice<br/>invoice prompt + vendor profile"] --> QI2[["validate_invoice"]] --> VI["Validate invoice<br/>required fields, PO ref, vendor tax ID<br/>(math errors become findings)"]
+        QI0 --> RI["Read<br/>same reading code"] --> QI1[["extract_invoice"]] --> EI["Extract<br/>code parser first · LLM fallback<br/>vendor profiles"] --> QI2[["validate_invoice"]] --> VI["Validate invoice<br/>required fields, PO ref, vendor tax ID<br/>(math errors become findings)"]
     end
 
     VP & VR & VI -- passes --> Q3[["queue: link"]]
-    VP & VR & VI -- "fails after retry" --> Q6
+    VP & VR & VI -- "fails after LLM fallback" --> Q6
     Q3 --> LINK["Link worker<br/>joins by PO number · wait limits · duplicates · unlinked invoices"]
     LINK -- "case complete or wait limit passed" --> Q4[["queue: match"]]
     Q4 --> RULES["Rules worker<br/>SKU match · tolerance policy · 11 verdicts · suspicious signals"]
@@ -126,8 +134,8 @@ flowchart TB
     classDef queue fill:#f8ead2,stroke:#d7932a,color:#1c2530
     classDef worker fill:#d8eeea,stroke:#2a9d8f,color:#1c2530
     classDef person fill:#ffffff,stroke:#586473,color:#1c2530
-    class Q1,QP1,QP2,QR1,QR2,QI1,QI2,Q3,Q4,Q5,Q6 queue
-    class OCR,EP,VP,ER,VR,EI,VI,LINK,RULES,AGENT worker
+    class QP0,QP1,QP2,QR0,QR1,QR2,QI0,QI1,QI2,Q3,Q4,Q5,Q6 queue
+    class RP,EP,VP,RR,ER,VR,RI,EI,VI,LINK,RULES,AGENT worker
     class HUMAN person
 ```
 
@@ -167,7 +175,31 @@ The simulator uses a simulated clock so a 15-day timeline replays in seconds, an
 
 ## The three lanes
 
-OCR depends on the file's **format**; extraction and validation depend on the document's **type** and **source system**. So OCR is one shared stage, and each type gets its own lane with two queues: extraction (an LLM call: slow, rate-limited, retried with feedback) and validation (code: fast, deterministic). Keeping them on separate queues lets a validation rule change be re-run over stored extractions without paying for the LLM again.
+The channel a file arrives on (ERP, warehouse, AP inbox) already gives its type, so each lane starts at arrival and runs three queues: **read**, **extract**, **validate**. The reading code depends only on the file's format and is shared by all three lanes; the queues are separate, so a backlog of scanned invoices never delays purchase orders. Extraction and validation are separate queues so a changed validation rule can be re-run over stored extractions without new LLM calls.
+
+**Code first, model only when needed.** Each step uses the cheapest route that is exact:
+
+```mermaid
+flowchart LR
+    F{file format} -- "Word (33%)" --> W["tables + text<br/>from the file"]
+    F -- "digital PDF (25%)" --> T["PDF text layer"]
+    F -- "scan: JPG, PNG,<br/>scanned PDF (42%)" --> O["Nemotron OCR"]
+    W & T --> C["code parser<br/>(lane's labels and table headers,<br/>source profile)"]
+    C --> V1{validates?}
+    V1 -- yes --> OK([validated document])
+    V1 -- no --> L["LLM extraction<br/>with retry and completeness check"]
+    O --> L
+    L --> V2{validates?}
+    V2 -- yes --> OK
+    V2 -- no --> HR([human review])
+```
+
+- **Word:** the file's own tables and paragraphs (`python-docx`). In the dataset, line items are a real table (`Part / SKU · Item Description · UOM · Qty Billed · Unit Price · Amount`) and header fields are labelled (`Invoice #: PKR-91061`, `Customer PO Ref: PO-2026-90004`), so a code parser reads them exactly.
+- **Digital PDF:** the text layer carries every field (`PO #: PO-2026-40030`, `1 PKG-3091 … EA 8 $22.50 $180.00`). Table rows wrap across lines, so the parser rejoins them; if it can't, the LLM reads the text layer, which still avoids OCR.
+- **Scans:** only pixels, so Nemotron OCR, then the LLM.
+- Every document records which route produced it (`code`, `llm_from_text`, `llm_from_ocr`), so each lane's scorecard shows its fallback rate and accuracy per route.
+
+**File properties are signals, not fields.** PDF producer and dates, and Word author and modified date, carry no invoice fields. They are kept with the document and can raise a suspicious signal (for example a PDF modified after its invoice date). In this synthetic dataset they are generation artifacts (`macOS Quartz PDFContext`, `python-docx`), so the signal is built but not scored.
 
 | | Purchase order lane | Goods receipt lane | Invoice lane |
 |---|---|---|---|
@@ -175,7 +207,8 @@ OCR depends on the file's **format**; extraction and validation depend on the do
 | Model | `PurchaseOrder` | `GoodsReceipt` | `Invoice` |
 | Prompt focus | PO number, vendor and tax ID, shipping terms, SKU lines with agreed prices, tax rate, freight | GRN and PO numbers, per-SKU ordered / received / accepted / rejected, condition, dock notes and stamps | Invoice number, PO and GRN references, vendor and tax ID, SKU lines, tax, freight, total |
 | Validation in code | Line totals = qty × price; subtotal + tax + freight = total | accepted + rejected = received for every line; every line has a SKU | Same arithmetic as the PO; PO reference present; vendor tax ID present. (Wrong arithmetic is recorded as a finding for the rules, not a validation failure: a vendor's math error is a real-world verdict, `REJECT_INVOICE_MATH_ERROR`.) |
-| Completeness check | Item rows in the parsed tables (step 01.9) | Item rows in the parsed tables | Item rows in the parsed tables |
+| Code parser reads | PO number, vendor block, line table (`Item / SKU · Description · UOM · Qty Ord · Unit Price · Extended`), totals | GRN and PO numbers, line table with ordered / received / accepted / rejected | Invoice number, PO and GRN refs, vendor block, line table, totals table |
+| Completeness check | Item rows in the source table vs extracted lines (step 01.9) | Same | Same |
 | Scored on | Field accuracy, PO documents | Field accuracy, receipt documents | Field accuracy, invoice documents |
 
 **Source profiles.** Tuning for a particular ERP, warehouse system or vendor template lives inside a lane as a small profile, not as another pipeline: a few lines of configuration (where the numbers sit, column names such as `Qty Ord`, date format) and optional worked examples that are added to that lane's prompt. Ten source systems are ten profiles in one lane. The dataset's vendors use distinct invoice templates (`template_style`), so profiles can be tried and measured on the invoice lane.
@@ -184,15 +217,14 @@ OCR depends on the file's **format**; extraction and validation depend on the do
 
 ## Reading each format
 
-| Format (dataset share) | Route | Check |
-|---|---|---|
-| Word `.docx` (33%) | Text and tables read directly from the file (no OCR) | Exact text; none needed |
-| Digital PDF (25%) | Render pages → Nemotron Parse | Cross-check amounts against the PDF text layer (step 01.8) |
-| Scanned PDF (7%) | Render pages → Nemotron Parse | No text layer; rely on extraction checks |
-| JPG / PNG scan (35%) | Image straight to Nemotron Parse (resized to its limit) | Skew, stamps and handwriting measured in the reading-accuracy step |
+| Format (dataset share) | Read | Extract | Check |
+|---|---|---|---|
+| Word `.docx` (33%) | Tables and paragraphs from the file | Code parser; LLM fallback | Exact text, nothing to cross-check |
+| Digital PDF (25%) | PDF text layer | Code parser; LLM fallback | Code-parsed amounts are the text layer itself |
+| Scanned PDF (7%) | Render pages → Nemotron OCR | LLM | Completeness check |
+| JPG / PNG scan (35%) | Image straight to Nemotron OCR (resized to its limit) | LLM | Completeness check; skew, stamps and handwriting measured in the reading-accuracy step |
 
-Rendering, parsing, cleaning and the text-layer cross-check exist from Phase 1 and are reused.
-
+Rendering, OCR, cleaning, the LLM retry and the completeness check exist from Phase 1 and are reused. The step 01.8 text-layer cross-check is kept for digital PDFs that fall back to OCR.
 ## Data model
 
 ```mermaid
@@ -362,7 +394,7 @@ Output is a validated `Proposal`: root cause, cited evidence (each citation chec
 A server-rendered review page (FastAPI, Jinja2, HTMX, same service):
 
 - **Clean cases:** a batch list with one-click approval.
-- **Flagged cases:** the documents side by side, the rules' findings, signals, and the agent's proposal and evidence.
+- **Flagged cases:** the documents side by side, the rules' findings, signals, the agent's proposal and evidence, and which route (code or LLM) produced each document.
 - **Needs-review documents:** extracted fields next to the original file, editable.
 
 An approval stores the approver, the decision and a hash of the exact action; a changed action needs a new approval. The result goes to `outcomes`.
@@ -372,7 +404,8 @@ An approval stores the approver, the decision and a hash of the exact action; a 
 | Measure | On | Method |
 |---|---|---|
 | Rules correctness | 2,000 train cases | Rules on ground-truth fields vs `tolerance_verdict` (target: all agree, or each disagreement explained) |
-| Field accuracy | Train sample during building; 500 test at the end | Extracted fields vs ground truth, **per lane**, per field and per format (Word, digital PDF, scanned PDF, image) |
+| Field accuracy | Train sample during building; 500 test at the end | Extracted fields vs ground truth, **per lane**, per field, per format and **per route** (code, LLM from text, LLM from OCR) |
+| Fallback rate | Same | Share of Word and digital-PDF documents per lane that needed the LLM |
 | Verdict accuracy end to end | 500 test cases, once, at the end | Full pipeline from files vs `tolerance_verdict`, with a confusion matrix |
 | Agent root cause | Flagged test cases | Proposal's cause vs the case's `primary_discrepancy_type` |
 
@@ -385,9 +418,9 @@ Phases 0–2 and step 03.1 are done and stay as they are. The new phases replace
 | Phase | Steps |
 |---|---|
 | **4 · Dataset** | 4.1 download the dataset and explore one case of each scenario · 4.2 arrival simulator: timelines for every case, printed as a schedule |
-| **5 · Reading every format** | 5.1 Word documents read directly · 5.2 images to Nemotron (skew, stamps, handwriting) · 5.3 digital and scanned PDFs, text-layer cross-check · 5.4 reading accuracy per format on a train sample |
-| **6 · The three lanes** | 6.1 the shared lane pieces: models, extraction with retry and completeness check, validation interface · 6.2 purchase order lane: prompt, validators, field accuracy on a train sample · 6.3 goods receipt lane: same · 6.4 invoice lane: same · 6.5 one source profile on the invoice lane, measured against the lane without it |
-| **7 · Database and queues** | 7.1 migrations: documents, cases, events (append-only) · 7.2 the queues (`ocr`, the six lane queues, `link`, `match`, `investigate`, `approve`); a job's life on a queue · 7.3 worker: idempotent handling, retries, dead-letter queue · 7.4 validation failure routed to human review |
+| **5 · Reading every format** | 5.1 Word: tables and paragraphs from the file · 5.2 digital PDF: text layer, rows rejoined · 5.3 scans (JPG, PNG, scanned PDF) through Nemotron OCR · 5.4 file properties kept and shown · 5.5 reading accuracy per format on a train sample |
+| **6 · The three lanes** | 6.1 the shared lane pieces: models, the code-first chain (parser → LLM fallback → human review), route recorded per document · 6.2 purchase order lane: code parser, LLM prompt, validators, accuracy and fallback rate on a train sample · 6.3 goods receipt lane: same · 6.4 invoice lane: same · 6.5 one vendor profile on the invoice lane, measured against the lane without it |
+| **7 · Database and queues** | 7.1 migrations: documents, cases, events (append-only) · 7.2 the queues (nine lane queues, then `link`, `match`, `investigate`, `approve`); a job's life on a queue · 7.3 worker: idempotent handling, retries, dead-letter queue · 7.4 validation failure routed to human review |
 | **8 · Tracking** | 8.1 link by PO number, in any arrival order · 8.2 wait limits on the simulated clock · 8.3 duplicates and unlinked invoices |
 | **9 · Rules** | 9.1 SKU matching and findings · 9.2 tolerance policy and the 11 verdicts · 9.3 suspicious signals · 9.4 rules on ground-truth fields for all 2,000 train cases |
 | **10 · Agent** | 10.1 one tool call through LangGraph on the NVIDIA model · 10.2 the read-only tools, one at a time · 10.3 the loop, `Proposal` and evidence check · 10.4 agent root cause on flagged train cases |
@@ -402,7 +435,7 @@ Phases 0–2 and step 03.1 are done and stay as they are. The new phases replace
 
 - Only `NVIDIA_API_KEY` exists today; cloud accounts come at Phase 14.
 - NVIDIA hosted endpoints are a trial for evaluation; parser and LLM stay behind interfaces.
-- The NVIDIA trial allows about 40 requests a minute. 1,500 test documents need at least 1,500 parse calls and 1,500 extraction calls, so the full test run (13.1) takes over an hour and must respect the rate limit. Parse and extraction results are cached by file hash so each document is paid for once.
+- The NVIDIA trial allows about 40 requests a minute. With code-first extraction, only the ~42% scanned documents need OCR, and LLM calls are needed for scans plus any fallbacks: for 1,500 test documents, roughly 630+ OCR calls and 630+ extraction calls, so the full test run (13.1) takes about 30–40 minutes and must respect the rate limit. Parse and extraction results are cached by file hash so each document is paid for once.
 - The dataset is about 1.2 GB; it is downloaded to `data/` (git-ignored), never committed.
 - Secrets never go in the repo, prompts, traces or step records.
 - Free tiers only; a budget alert at Phase 14.
@@ -412,7 +445,9 @@ Phases 0–2 and step 03.1 are done and stay as they are. The new phases replace
 - Document role comes from the arrival channel (ERP, warehouse, AP inbox); validation confirms the content matches the role.
 - Wait limit: 10 simulated days from when a case opens.
 - Simulated clock with a fixed seed for repeatable replays.
-- Word files are read with `python-docx`, not converted to images.
+- Word files are read with `python-docx`, not converted to images; digital PDFs from the text layer with `pypdfium2`.
+- Lanes start at arrival with a read queue each; there is no shared OCR queue.
+- Code parsers are per lane, driven by the lane's labels and table headers; a vendor or source profile can add more.
 - Extraction and validation are separate queues within each lane, so validation rules can be re-run without new LLM calls.
 - A vendor's arithmetic error is recorded as a finding for the rules, not a validation failure, so it reaches the `REJECT_INVOICE_MATH_ERROR` verdict instead of the human-review queue for unreadable documents.
 - Source profiles are configuration plus optional examples inside a lane.
