@@ -4,35 +4,46 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-PLAN = ROOT / "docs/superpowers/specs/2026-11-05-three-way-match-rebuild-design.md"
+PLAN = ROOT / "docs/superpowers/specs/2026-11-05-three-way-match-rebuild-design.md"  # phases 0-2 and step 3.1
+NEW_PLAN = ROOT / "docs/superpowers/specs/2026-11-28-dataset-pipeline-design.md"  # phases 4-14
 STEPS = ROOT / "docs/steps"
 OUT = ROOT / "docs/PROGRESS.md"
 
 # Which system components each phase builds, for the system map.
 COMPONENTS = [
-    ("pdfs", "Source PDFs<br/>Hugging Face", 1), ("read", "Read<br/>fetch · render · parse<br/>clean · extract", 1),
-    ("xcheck", "Cross-check<br/>PDF text layer", 1), ("match", "Rule matcher", 2),
-    ("state", "State machine<br/>+ Postgres", 3), ("queue", "Job queue<br/>+ worker", 3),
-    ("api", "API + webhooks", 4), ("ingest", "Ingestion<br/>replay · reconcile", 5),
-    ("checks", "Duplicate · fraud<br/>injection checks", 6), ("agent", "Resolution agent", 7),
-    ("approve", "Human approval", 8), ("exec", "Executor<br/>erp_postings", 8),
-    ("obs", "Traces · logs · alerts", 9), ("cloud", "Cloud Run + Supabase", 11),
+    ("data", "Dataset + arrival<br/>simulator", 4), ("read", "Read every format<br/>Word · PDF text · OCR", 5),
+    ("lanes", "Three lanes<br/>code parser · LLM fallback<br/>validate", 6), ("queues", "Postgres queues<br/>+ workers", 7),
+    ("link", "Link by PO number<br/>wait limits · duplicates", 8), ("rules", "Rules<br/>11 verdicts · signals", 9),
+    ("agent", "Agent<br/>investigates flags", 10), ("approve", "Human approval", 11),
+    ("obs", "API · traces · ops page", 12), ("eval", "500-case scorecard", 13), ("cloud", "Cloud Run + Supabase", 14),
 ]
-EDGES = ["ingest --> api", "api --> queue", "queue --> state", "pdfs --> read", "pdfs --> xcheck", "state --> read",
-         "read --> checks", "checks --> match", "xcheck --> match", "match -- clean --> approve",
-         "match -- exception --> agent", "agent --> approve", "approve --> exec"]
+EDGES = ["data --> read", "read --> lanes", "lanes --> link", "link --> rules", "rules -- clean --> approve",
+         "rules -- flagged --> agent", "agent --> approve", "queues -.- lanes", "queues -.- link"]
+
+
+def _step(phase: int, number: str, what: str) -> dict:
+    step_id = f"{phase:02d}.{number}"
+    return {"id": step_id, "what": what, "record": next(STEPS.glob(f"{step_id}-*.md"), None)}
 
 
 def plan():
+    """Phases 0-2 and step 3.1 from the first design (Northwind); phases 4-14 from the dataset pipeline design."""
     phases, current = [], None
     for line in PLAN.read_text().splitlines():
         if m := re.match(r"### Phase (\d+): (.+)", line):
-            current = {"n": int(m[1]), "name": m[2], "steps": []}
-            phases.append(current)
+            number = int(m[1])
+            name = {1: f"{m[2]} (Northwind, superseded)", 2: f"{m[2]} (Northwind, superseded)", 3: "Local database"}.get(number, m[2])
+            current = {"n": number, "name": name, "steps": []} if number <= 3 else None
+            if current:
+                phases.append(current)
         elif current and (m := re.match(r"\| (\d+)\.(\d+) \| ([^|]+) \|", line)):
-            step_id = f"{int(m[1]):02d}.{m[2]}"
-            record = next(STEPS.glob(f"{step_id}-*.md"), None)
-            current["steps"].append({"id": step_id, "what": m[3].strip(), "record": record})
+            if current["n"] < 3 or m[2] == "1":
+                current["steps"].append(_step(int(m[1]), m[2], m[3].strip()))
+    for line in NEW_PLAN.read_text().splitlines():
+        if m := re.match(r"\| \*\*(\d+) · ([^*]+)\*\* \| (.+) \|$", line):
+            number = int(m[1])
+            steps = [re.match(r"(\d+)\.(\d+) (.+)", part.strip()) for part in m[3].split(" · ")]
+            phases.append({"n": number, "name": m[2].strip(), "steps": [_step(number, s[2], s[3]) for s in steps if s]})
     return phases
 
 
@@ -61,7 +72,7 @@ def main() -> None:
         "```mermaid",
         "flowchart TB",
     ]
-    rows = [("Build the pieces", range(0, 4)), ("Connect them", range(4, 8)), ("Finish and ship", range(8, 12))]
+    rows = [("Northwind start", range(0, 4)), ("Read the dataset", range(4, 7)), ("Pipeline", range(7, 11)), ("Finish and ship", range(11, 15))]
     for title, numbers in rows:
         lines += [f'  subgraph row{numbers.start}["{title}"]', "    direction LR"]
         group = [p for p in phases if p["n"] in numbers]
@@ -69,10 +80,10 @@ def main() -> None:
             finished = sum(1 for s in p["steps"] if s["record"])
             lines.append(f'    P{p["n"]}["{p["n"]} · {p["name"]}<br/>{finished}/{len(p["steps"])}"]:::{phase_class(p)}')
         lines += ["    " + " --> ".join(f"P{p['n']}" for p in group), "  end"]
-    lines += ["  row0 --> row4 --> row8"]
+    lines += ["  " + " --> ".join(f"row{numbers.start}" for _, numbers in rows)]
     lines += _classes() + ["```", "", "## What exists in the system so far", "", "```mermaid", "flowchart LR"]
     platform_nodes = []
-    platform = {"obs", "cloud"}
+    platform = {"obs", "eval", "cloud"}
     for key, label, phase in COMPONENTS:
         state = "done" if phase <= built_phase else ("next" if next_step and int(next_step["id"][:2]) == phase else "todo")
         node = f'["{label}"]:::{state}'

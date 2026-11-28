@@ -17,6 +17,22 @@ High-level design: [Three-Way Match Agent](https://devlcodes.github.io/agentic-a
 | [`src/three_way_match/crosscheck.py`](../src/three_way_match/crosscheck.py) | Compare parsed text with the PDF text layer | [01.8](steps/01.8-crosscheck.md) |
 | [`src/three_way_match/completeness.py`](../src/three_way_match/completeness.py) | Count item rows in parsed tables for the extraction check | [01.9](steps/01.9-extraction-completeness.md) |
 | [`src/three_way_match/match.py`](../src/three_way_match/match.py) | Rule-based three-way match | [02.1](steps/02.1-match-clean.md) |
+| [`src/three_way_match/dataset.py`](../src/three_way_match/dataset.py) | DevLCodes dataset: case records and files from Hugging Face | [04.1](steps/04.1-dataset.md) |
+
+## Dataset and arrival
+
+From step [04.1](steps/04.1-dataset.md), the source is [DevLCodes/three-way-matching-dataset](https://huggingface.co/datasets/DevLCodes/three-way-matching-dataset): 2,000 train and 500 test cases, 13 scenarios, 11 verdicts. Phases 1–2 above used Northwind and are superseded.
+
+```python
+REPO = "DevLCodes/three-way-matching-dataset"
+DATASET_DIR = Path("data/dataset")
+class CaseRecord(BaseModel)  # case_id, split, scenario, tolerance_verdict, po_file, grn_file | None,
+                             # invoice_file, duplicate_invoice_file | None, primary_discrepancy_note | None, ground_truth
+def load_cases(split: str) -> list[CaseRecord]
+def fetch_case_files(case: CaseRecord) -> dict[str, Path]  # roles: purchase_order, goods_receipt, invoice, duplicate_invoice
+```
+
+Files are fetched with `hf_hub_download(..., repo_type="dataset", local_dir=DATASET_DIR)`, only when not already on disk. Empty file columns become `None`.
 
 ## Data model
 
